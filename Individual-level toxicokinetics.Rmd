@@ -1,0 +1,2940 @@
+---
+title: "Individual-level toxicokinetics"
+author: "Jia-Yin Xu"
+date: "2026-09-06"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 0. Working directory
+```{r}
+# Place this R Markdown file and "SI data.xlsx" in the same folder.
+# In RStudio, set the folder containing this R Markdown file as the working directory:
+# Session -> Set Working Directory -> To Source File Location
+# Check the current working directory:
+
+getwd()
+```
+
+# 1. Packages and data
+```{r}
+library(readxl)
+library(dplyr)
+library(ggplot2)
+
+library(deSolve)
+library(FME)
+
+library(moderndive)
+library(ggpp)
+library(patchwork)
+library(grid)
+
+# Place this R Markdown file and "SI data.xlsx" in the same
+# working directory before running the code.
+
+data_file <- "SI data.xlsx"
+
+# Check that the input file is available
+if (!file.exists(data_file)) {
+  stop(
+    '"SI data.xlsx" was not found in the working directory.'
+  )
+}
+
+# Row 3 contains the variable names; rows 1-2 contain descriptions and units.
+d_mussel_all <- read_excel(
+  data_file,
+  sheet = "Isotope in mussel",
+  skip = 2
+)
+
+d_water_all <- read_excel(
+  data_file,
+  sheet = "Isotope in seawater",
+  skip = 2
+)
+
+d_tk_all <- read_excel(
+  data_file,
+  sheet = "Toxicokinetics",
+  skip = 2
+)
+
+
+```
+
+# 2. User-defined settings
+Specify the temperature treatment and experimental time points.
+Tracer settings are defined separately for each isotope-tracing method.
+```{r}
+#==========================================================
+# User-defined settings
+#==========================================================
+
+# Temperature treatment
+temperature <- 15
+
+
+# Experimental time points (day)
+T0_day <- 0
+T1_day <- 1
+T2_day <- 5
+T3_day <- 6
+
+# Select data for the specified temperature
+d_mussel <- d_mussel_all %>%
+  filter(Temperature == temperature)
+
+d_water <- d_water_all %>%
+  filter(Temperature == temperature)
+
+# Time sequence used for numerical integration
+times <- seq(T0_day, T3_day, by = 1 / 48)
+```
+
+# 3. Common toxicokinetic model
+For both experimental designs, two measured metal components were modeled simultaneously using the same uptake rate constant (ku) and elimination rate constant (ke).
+
+Model equations:
+
+dM1/dt = 1000 × ku × W(t) × Cw1(t) - ke × M1(t)
+dM2/dt = 1000 × ku × W(t) × Cw2(t) - ke × M2(t)
+
+where:
+
+- M1 and M2 are the newly accumulated metal masses in soft tissue (ng);
+- Cw1 and Cw2 are the corresponding measured concentrations in seawater (µg/L);
+- ku is the uptake rate constant (L/g/day);
+- ke is the elimination rate constant (1/day);
+- W(t) is the soft-tissue dry weight (g).
+
+The factor 1000 converts µg to ng.
+
+## 3.1 Change in soft-tissue dry weight
+Because mussels were sampled destructively, temporal changes in soft-tissue mass could not be measured repeatedly in the same individual.
+
+For each temperature treatment, the proportional change in soft-tissue mass between T1 and T3 was estimated from shell-size-normalized dry weight.
+For each individual sampled at T3, dry weight at T1 was then back-calculated from this proportional change.
+
+Soft-tissue dry weight was assumed to change linearly with time. The trajectory defined by the estimated T1 dry weight and the measured T3 dry weight was extrapolated backward to T0 and used to obtain W(t) throughout the experiment.
+```{r}
+#==========================================================
+# Estimate time-varying soft-tissue dry weight
+#==========================================================
+
+# Calculate shell-size-normalized dry weight at T1 and T3
+weight_summary <- d_mussel %>%
+  filter(
+    time %in% c("T1", "T3"),
+    !is.na(dw_g),
+    !is.na(shelllength_mm),
+    !is.na(shellwidth_mm),
+    !is.na(shellheight_mm)
+  ) %>%
+  mutate(
+    SL_cm = shelllength_mm / 10,
+    SW_cm = shellwidth_mm  / 10,
+    SH_cm = shellheight_mm / 10,
+
+    W_normalized =
+      dw_g / (SL_cm * SW_cm * SH_cm)
+  ) %>%
+  group_by(time) %>%
+  summarise(
+    mean_W_normalized = mean(W_normalized, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Proportional change in soft-tissue mass from T1 to T3
+W_ratio <-
+  weight_summary$mean_W_normalized[weight_summary$time == "T3"] /
+  weight_summary$mean_W_normalized[weight_summary$time == "T1"]
+
+# Linear dry-weight trajectory between T1 and T3
+# The same trajectory is extrapolated backward to T0
+W_function <- function(t, W_T1, W_T3) {
+
+  W_T1 +
+    (W_T3 - W_T1) *
+    (t - T1_day) /
+    (T3_day - T1_day)
+}
+```
+
+## 3.2 Time-varying metal concentrations in seawater
+Measured metal concentrations in seawater were linearly interpolated between sampling times to obtain continuous concentration functions for use in the toxicokinetic model.
+```{r}
+#==========================================================
+# Interpolate metal concentrations in seawater
+#==========================================================
+
+# Create a continuous seawater concentration function
+make_Cw <- function(data, isotope) {
+
+  data_i <- data %>%
+    filter(
+      !is.na(D),
+      !is.na(.data[[isotope]])
+    ) %>%
+    arrange(D)
+
+  approxfun(
+    x = data_i$D,
+    y = data_i[[isotope]],
+    rule = 2
+  )
+}
+
+```
+
+## 3.3 Toxicokinetic model function
+Two measured metal components were modeled simultaneously using the same uptake and elimination rate constants.
+```{r}
+#==========================================================
+# Toxicokinetic model
+#==========================================================
+
+TK_model <- function(
+  t,
+  state,
+  parameters,
+  Cw_1,
+  Cw_2
+) {
+
+  ku   <- parameters["ku"]
+  ke   <- parameters["ke"]
+  W_T1 <- parameters["W_T1"]
+  W_T3 <- parameters["W_T3"]
+
+  # Soft-tissue dry weight at time t
+  W_t <- W_function(
+    t = t,
+    W_T1 = W_T1,
+    W_T3 = W_T3
+  )
+
+  # Current accumulated metal masses
+  M1 <- state[1]
+  M2 <- state[2]
+
+  # Uptake and elimination
+  dM1 <- 1000 * ku * W_t * Cw_1(t) - ke * M1
+  dM2 <- 1000 * ku * W_t * Cw_2(t) - ke * M2
+
+  list(c(dM1, dM2))
+}
+```
+
+
+# 4. Method 1. Single isotope method
+For this isotope-tracing approach, the initial value of ku was estimated from the accumulation of the natural metal during the T1-T3 exposure period.
+
+The mean seawater concentration of the natural metal and mean soft-tissue dry weight over this period were used only to obtain an initial estimate of ku. The subsequent model fitting used the full time-varying Cw(t) and W(t).
+
+## 4.1 Tracer settings
+```{r}
+#==========================================================
+# Method 1: tracer settings
+#==========================================================
+
+# Example: Cu
+enriched_isotope <- "Cu65"
+natural_metal     <- "Cu_natural"
+
+# Continuous seawater concentration functions
+Cw_enriched <- make_Cw(d_water, enriched_isotope)
+Cw_natural  <- make_Cw(d_water, natural_metal)
+
+
+```
+
+## 4.2 Initial estimate of the elimination rate constant
+An initial value of ke was estimated from the decrease in the mean enriched-isotope mass between T1 and T3. This value was used only to initialize the optimization; ku and ke were subsequently fitted simultaneously for each individual.
+```{r}
+#==========================================================
+# Method 1: initial estimate of ke
+#==========================================================
+
+# Mean enriched-isotope mass at T1 and T3
+ke_summary_method1 <- d_mussel %>%
+  filter(time %in% c("T1", "T3")) %>%
+  group_by(time) %>%
+  summarise(
+    mean_enriched = mean(
+      .data[[enriched_isotope]],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+M_enriched_T1 <-
+  ke_summary_method1$mean_enriched[
+    ke_summary_method1$time == "T1"
+  ]
+
+M_enriched_T3 <-
+  ke_summary_method1$mean_enriched[
+    ke_summary_method1$time == "T3"
+  ]
+
+# Initial ke estimated from the decline in the enriched isotope
+ke_initial_method1 <-
+  (log(M_enriched_T1) - log(M_enriched_T3)) /
+  (T3_day - T1_day)
+```
+
+
+## 4.3 Data used for individual fitting and residuals
+The model was fitted separately to each mussel sampled at T3.
+For each individual, ku and ke were estimated simultaneously by minimizing the relative residuals between modeled and measured enriched-isotope and natural-metal masses.
+Relative residual = (modeled - measured) / measured
+```{r}
+#==========================================================
+# Method 1: data and residual function
+#==========================================================
+
+# Use T3 individuals with positive measured masses and dry weight
+d_T3_method1 <- d_mussel %>%
+  filter(
+    time == "T3",
+    .data[[enriched_isotope]] > 0,
+    .data[[natural_metal]] > 0,
+    dw_g > 0
+  )
+
+# Residual function used for parameter fitting
+fn_resid_method1 <- function(parameters_to_fit,
+  organism_i) {
+
+  ku <- parameters_to_fit[1]
+  ke <- parameters_to_fit[2]
+
+  # Measured T3 dry weight and back-calculated T1 dry weight
+  W_T3_i <- organism_i$dw_g
+  W_T1_i <- W_T3_i / W_ratio
+
+  # Integrate the TK model from T0 to T3
+  out <- ode(
+    y = c(M1 = 0, M2 = 0),
+    times = times,
+    func = TK_model,
+    parms = c(
+      ku   = ku,
+      ke   = ke,
+      W_T1 = W_T1_i,
+      W_T3 = W_T3_i
+    ),
+    Cw_1 = Cw_enriched,
+    Cw_2 = Cw_natural
+  )
+
+  # Modeled masses at T3
+  M_enriched_model <- out[nrow(out), "M1"]
+  M_natural_model  <- out[nrow(out), "M2"]
+
+  # Relative residuals
+  c(
+    M_enriched_model /
+      organism_i[[enriched_isotope]] - 1,
+
+    M_natural_model /
+      organism_i[[natural_metal]] - 1
+  )
+}
+```
+
+
+## 4.4 Initial estimate of the uptake rate constant
+The initial value of ku was estimated from natural-metal accumulation during the T1-T3 exposure period using the mean seawater concentration and mean soft-tissue dry weight over this interval.
+```{r}
+#==========================================================
+# Method 1: initial estimate of ku
+#==========================================================
+
+# Mean seawater concentration of the natural metal during T1-T3
+Cw_natural_mean_T1_T3 <- integrate(
+  f = Cw_natural,
+  lower = T1_day,
+  upper = T3_day
+)$value / (T3_day - T1_day)
+
+# Function for calculating the initial ku of one T3 individual
+get_ku_initial_method1 <- function(organism_i) {
+
+  # Measured T3 dry weight and back-calculated T1 dry weight
+  W_T3_i <- organism_i$dw_g
+  W_T1_i <- W_T3_i / W_ratio
+
+  # Mean dry weight during T1-T3
+  W_mean_T1_T3 <- (W_T1_i + W_T3_i) / 2
+
+  # Initial ku based on natural metal accumulation
+  ku_initial <-
+    organism_i[[natural_metal]] /
+    (
+      (T3_day - T1_day) *
+      Cw_natural_mean_T1_T3 *
+      1000 *
+      W_mean_T1_T3
+    )
+
+  ku_initial
+}
+```
+
+## 4.5 Individual parameter fitting
+For each mussel sampled at T3, ku and ke were fitted simultaneously using the enriched-isotope and natural-metal measurements. Individual T1 dry weight was back-calculated from the measured T3 dry weight before model integration.
+
+The fitted model was then integrated once more to obtain the modeled newly accumulated masses at T3. Individual fitting trajectories were saved for diagnostic inspection.
+```{r}
+#==========================================================
+# Method 1: fit ku and ke for each T3 individual
+#==========================================================
+
+n_organism <- nrow(d_T3_method1)
+
+# Vectors for fitted parameters and modeled T3 masses
+ku_fit_method1_Cu <- numeric(n_organism)
+ke_fit_method1_Cu <- numeric(n_organism)
+
+M_enriched_fit <- numeric(n_organism)
+M_natural_fit  <- numeric(n_organism)
+
+# Optimization bounds relative to the initial estimates
+# These values can be adjusted if convergence requires a wider search range.
+ku_lower_factor <- 0.01
+ku_upper_factor <- 3
+ke_lower_factor <- 0.01
+ke_upper_factor <- 5
+
+# Create a timestamped folder for individual fitting diagnostics
+fit_SN_method1_Cu <- gsub("[: -]", "", Sys.time())
+
+diagnostic_dir_method1_Cu <- paste0(
+  "Method1_Cu_fit_diagnostics_",
+  fit_SN_method1_Cu
+)
+
+dir.create(
+  diagnostic_dir_method1_Cu,
+  showWarnings = FALSE
+)
+
+for (i in seq_len(n_organism)) {
+
+  organism_i <- d_T3_method1[i, ]
+
+  # Initial ku for this individual
+  ku_initial <- get_ku_initial_method1(organism_i)
+
+  # Fit ku and ke simultaneously
+  fit_TK <- modFit(
+    f = fn_resid_method1,
+    p = c(
+      ku_initial,
+      ke_initial_method1
+    ),
+    organism_i = organism_i,
+    method = "BFGS",
+    lower = c(
+      ku_initial * ku_lower_factor,
+      ke_initial_method1 * ke_lower_factor
+    ),
+    upper = c(
+      ku_initial * ku_upper_factor,
+      ke_initial_method1 * ke_upper_factor
+    )
+  )
+
+  ku_fit_method1_Cu[i] <- fit_TK$par[1]
+  ke_fit_method1_Cu[i] <- fit_TK$par[2]
+
+  # Individual dry-weight trajectory
+  W_T3_i <- organism_i$dw_g
+  W_T1_i <- W_T3_i / W_ratio
+
+  # Integrate the model using the fitted parameters
+  out_fit <- ode(
+    y = c(M1 = 0, M2 = 0),
+    times = times,
+    func = TK_model,
+    parms = c(
+      ku   = ku_fit_method1_Cu[i],
+      ke   = ke_fit_method1_Cu[i],
+      W_T1 = W_T1_i,
+      W_T3 = W_T3_i
+    ),
+    Cw_1 = Cw_enriched,
+    Cw_2 = Cw_natural
+  )
+
+  # Modeled masses at T3
+  M_enriched_fit[i] <- out_fit[nrow(out_fit), "M1"]
+  M_natural_fit[i]  <- out_fit[nrow(out_fit), "M2"]
+
+  # Individual fitting diagnostic plot
+  d_fit_i <- as.data.frame(out_fit)
+
+  p_fit_i <- ggplot(d_fit_i, aes(x = time)) +
+
+  geom_line(
+    aes(y = M1, color = "Enriched isotope")
+  ) +
+
+  geom_line(
+    aes(y = M2, color = "Natural metal")
+  ) +
+
+  geom_point(
+    data = data.frame(
+      time = c(T3_day, T3_day),
+      mass = c(
+        organism_i[[enriched_isotope]],
+        organism_i[[natural_metal]]
+      ),
+      source = c(
+        "Enriched isotope",
+        "Natural metal"
+      )
+    ),
+    aes(
+      x = time,
+      y = mass,
+      color = source
+    ),
+    inherit.aes = FALSE,
+    size = 2
+  ) +
+
+  scale_color_manual(
+    values = c(
+      "Enriched isotope" = "black",
+      "Natural metal" = "red2"
+    ),
+    labels = c(
+      "Enriched isotope" = enriched_isotope,
+      "Natural metal" = natural_metal
+    )
+  ) +
+
+  labs(
+    x = "Time (day)",
+    y = "Newly accumulated metal mass (ng)",
+    color = NULL
+  ) +
+
+  theme_classic()
+
+  # Save one diagnostic plot for each individual
+  ggsave(
+      filename = file.path(
+      diagnostic_dir_method1_Cu,
+      paste0("fit_", i, ".png")),
+    plot = p_fit_i,
+    dpi = 300
+  )
+}
+
+# Add fitted parameters and modeled values to the T3 data
+fit_method1 <- d_T3_method1 %>%
+  mutate(
+    ku = ku_fit_method1_Cu,
+    ke = ke_fit_method1_Cu,
+    enriched_modeled = M_enriched_fit,
+    natural_modeled = M_natural_fit
+  )
+
+
+```
+
+## 4.6 Goodness of fit
+Goodness of fit was evaluated by comparing the modeled and measured newly accumulated metal masses at T3. The solid line represents the 1:1 relationship, and the dashed lines indicate two-fold deviation from the measured values.
+```{r}
+#==========================================================
+# Method 1: goodness of fit
+#==========================================================
+
+# Combine the enriched-isotope and natural-metal data for plotting
+gof_method1 <- bind_rows(
+  data.frame(
+    measured = fit_method1[[enriched_isotope]],
+    modeled  = fit_method1$enriched_modeled,
+    source   = "Enriched isotope"
+  ),
+  data.frame(
+    measured = fit_method1[[natural_metal]],
+    modeled  = fit_method1$natural_modeled,
+    source   = "Natural metal"
+  )
+)
+
+# Modeled vs. measured metal masses
+p_gof_method1 <- ggplot(
+  gof_method1,
+  aes(
+    x = measured,
+    y = modeled,
+    color = source
+  )
+) +
+  geom_point(
+    shape = 21,
+    fill = NA
+  ) +
+
+  # 1:1 line
+  geom_abline(
+    slope = 1,
+    intercept = 0
+  ) +
+
+  # Two-fold deviation
+  geom_abline(
+    slope = 1,
+    intercept = log10(2),
+    linetype = "dashed",
+    color = "grey"
+  ) +
+  geom_abline(
+    slope = 1,
+    intercept = -log10(2),
+    linetype = "dashed",
+    color = "grey"
+  ) +
+  scale_x_log10() +
+  scale_y_log10() +
+annotation_logticks(
+  sides = "bl",
+  size = 0.35,
+  short = unit(0.05, "cm"),
+  mid   = unit(0.07, "cm"),
+  long  = unit(0.10, "cm")
+) +
+scale_color_manual(
+  values = c(
+    "Enriched isotope" = "black",
+    "Natural metal" = "red2"
+  ),
+  labels = c(
+    "Enriched isotope" = enriched_isotope,
+    "Natural metal" = natural_metal
+  )
+) +
+
+labs(
+  x = "Measured newly accumulated metal mass (ng)",
+  y = "Modeled newly accumulated metal mass (ng)",
+  color = NULL
+)+
+
+  theme_classic()+
+  theme(legend.position = c(0.05, 0.95), 
+        legend.justification = c(0, 1))
+
+p_gof_method1
+```
+
+## 4.7 Export fitted parameters
+The fitted ku and ke values, together with the measured and modeled enriched-isotope and natural-metal masses for each T3 individual, were exported for further analysis.
+```{r}
+#==========================================================
+# Method 1: export fitted results
+#==========================================================
+
+write.csv(
+  fit_method1,
+  file = paste0(
+    "Method1_Cu_fitted_parameters_",
+    fit_SN_method1_Cu,
+    ".csv"
+  ),
+  row.names = FALSE
+)
+```
+
+# 5. Method 2. Double isotope method
+For this isotope-tracing approach, two isotope tracers were modeled simultaneously using the same uptake rate constant (ku) and elimination rate constant (ke).
+
+The initial value of ku was estimated from the accumulation of isotope 2 during the T2-T3 exposure period. The mean seawater concentration of isotope 2 and mean soft-tissue dry weight over this period were used only to obtain an initial estimate of ku. The subsequent model fitting used the full time-varying Cw(t) and W(t).
+## 5.1 Tracer settings
+```{r}
+#==========================================================
+# Method 2: tracer settings
+#==========================================================
+
+# Example: Zn
+isotope_1 <- "Zn68"
+isotope_2 <- "Zn66"
+
+
+# Continuous seawater concentration functions
+Cw_isotope1 <- make_Cw(d_water_method2, isotope_1)
+Cw_isotope2 <- make_Cw(d_water_method2, isotope_2)
+
+```
+
+
+## 5.2 Initial estimate of the elimination rate constant
+
+An initial value of ke was estimated from the decrease in the mean mass of isotope 1 between T1 and T3. This value was used only to initialize the optimization; ku and ke were subsequently fitted simultaneously for each individual.
+```{r}
+#==========================================================
+# Method 2: initial estimate of ke
+#==========================================================
+
+# Mean isotope-1 mass at T1 and T3
+ke_summary_method2 <- d_mussel %>%
+  filter(
+    time %in% c("T1", "T3"),
+    shelllength_mm >= 10,
+    shelllength_mm <= 30
+  ) %>%   
+  
+# For the Zn example, the initial ke was estimated using mussels with shell lengths of 10-30 mm to reduce differences in body-size distribution between the destructively sampled T1 and T3 groups.
+# This size restriction was used only to initialize the optimization.
+# No shell-length restriction was applied when estimating the initial ke for the other metals.
+  
+  group_by(time) %>%
+  summarise(
+    mean_isotope1 = mean(
+      .data[[isotope_1]],
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+M_isotope1_T1 <-
+  ke_summary_method2$mean_isotope1[
+    ke_summary_method2$time == "T1"
+  ]
+
+M_isotope1_T3 <-
+  ke_summary_method2$mean_isotope1[
+    ke_summary_method2$time == "T3"
+  ]
+
+# Initial ke estimated from the decline in isotope 1
+ke_initial_method2 <-
+  (log(M_isotope1_T1) - log(M_isotope1_T3)) /
+  (T3_day - T1_day)
+```
+
+## 5.3 Data used for individual fitting and residuals
+The model was fitted separately to each mussel sampled at T3.
+For each individual, ku and ke were fitted simultaneously using the relative residuals between modeled and measured masses of the two isotopes.
+Relative residual = (modeled - measured) / measured
+```{r}
+#==========================================================
+# Method 2: data and residual function
+#==========================================================
+
+# Use T3 individuals with positive measured isotope masses and dry weight
+d_T3_method2 <- d_mussel %>%
+  filter(
+    time == "T3",
+    .data[[isotope_1]] > 0,
+    .data[[isotope_2]] > 0,
+    dw_g > 0
+  )
+
+# Residual function used for parameter fitting
+fn_resid_method2 <- function(parameters_to_fit, organism_i) {
+
+  ku <- parameters_to_fit[1]
+  ke <- parameters_to_fit[2]
+
+  # Measured T3 dry weight and back-calculated T1 dry weight
+  W_T3_i <- organism_i$dw_g
+  W_T1_i <- W_T3_i / W_ratio
+
+  # Integrate the TK model from T0 to T3
+  out <- ode(
+    y = c(M1 = 0, M2 = 0),
+    times = times,
+    func = TK_model,
+    parms = c(
+      ku   = ku,
+      ke   = ke,
+      W_T1 = W_T1_i,
+      W_T3 = W_T3_i
+    ),
+    Cw_1 = Cw_isotope1,
+    Cw_2 = Cw_isotope2
+  )
+
+  # Modeled isotope masses at T3
+  M_isotope1_model <- out[nrow(out), "M1"]
+  M_isotope2_model <- out[nrow(out), "M2"]
+
+  # Relative residuals
+  c(
+    M_isotope1_model /
+      organism_i[[isotope_1]] - 1,
+
+    M_isotope2_model /
+      organism_i[[isotope_2]] - 1
+  )
+}
+```
+
+
+## 5.4 Initial estimate of the uptake rate constant
+The initial value of ku was estimated from isotope-2 accumulation during the T2-T3 exposure period using the mean seawater concentration and mean soft-tissue dry weight over this interval.
+```{r}
+#==========================================================
+# Method 2: initial estimate of ku
+#==========================================================
+
+# Mean seawater concentration of isotope 2 during T2-T3
+Cw_isotope2_mean_T2_T3 <- integrate(
+  f = Cw_isotope2,
+  lower = T2_day,
+  upper = T3_day
+)$value / (T3_day - T2_day)
+
+# Function for calculating the initial ku of one T3 individual
+get_ku_initial_method2 <- function(organism_i) {
+
+  # Measured T3 dry weight and back-calculated T1 dry weight
+  W_T3_i <- organism_i$dw_g
+  W_T1_i <- W_T3_i / W_ratio
+
+  # Dry weight at T2 from the individual linear trajectory
+  W_T2_i <- W_function(
+    t = T2_day,
+    W_T1 = W_T1_i,
+    W_T3 = W_T3_i
+  )
+
+  # Mean dry weight during T2-T3
+  W_mean_T2_T3 <- (W_T2_i + W_T3_i) / 2
+
+  # Initial ku based on isotope-2 accumulation
+  ku_initial <-
+    organism_i[[isotope_2]] /
+    (
+      (T3_day - T2_day) *
+      Cw_isotope2_mean_T2_T3 *
+      1000 *
+      W_mean_T2_T3
+    )
+
+  ku_initial
+}
+```
+
+
+
+## 5.5 Individual parameter fitting
+For each mussel sampled at T3, ku and ke were fitted simultaneously using the two isotope measurements. Individual T1 dry weight was back-calculated from the measured T3 dry weight before model integration.
+
+The fitted model was then integrated once more to obtain the modeled newly accumulated isotope masses at T3. Individual fitting trajectories were saved for diagnostic inspection.
+```{r}
+#==========================================================
+# Method 2: fit ku and ke for each T3 individual
+#==========================================================
+
+n_organism <- nrow(d_T3_method2)
+
+# Vectors for fitted parameters and modeled T3 isotope masses
+ku_fit_method2_Zn <- numeric(n_organism)
+ke_fit_method2_Zn <- numeric(n_organism)
+
+M_isotope1_fit <- numeric(n_organism)
+M_isotope2_fit <- numeric(n_organism)
+
+# Optimization bounds relative to the initial estimates
+# These values correspond to the Zn example.
+ku_lower_factor <- 0.1
+ku_upper_factor <- 30
+ke_lower_factor <- 0.1
+ke_upper_factor <- 50
+
+# Create a timestamped folder for individual fitting diagnostics
+fit_SN_method2_Zn <- gsub("[: -]", "", Sys.time())
+
+diagnostic_dir_method2_Zn <- paste0(
+  "Method2_Zn_fit_diagnostics_",
+  fit_SN_method2_Zn
+)
+
+dir.create(
+  diagnostic_dir_method2_Zn,
+  showWarnings = FALSE
+)
+
+for (i in seq_len(n_organism)) {
+
+  organism_i <- d_T3_method2[i, ]
+
+  # Initial ku for this individual
+  ku_initial <- get_ku_initial_method2(organism_i)
+
+  # Fit ku and ke simultaneously
+  fit_TK <- modFit(
+    f = fn_resid_method2,
+    p = c(
+      ku_initial,
+      ke_initial_method2
+    ),
+    organism_i = organism_i,
+    method = "BFGS",
+    lower = c(
+      ku_initial * ku_lower_factor,
+      ke_initial_method2 * ke_lower_factor
+    ),
+    upper = c(
+      ku_initial * ku_upper_factor,
+      ke_initial_method2 * ke_upper_factor
+    )
+  )
+
+  ku_fit_method2_Zn[i] <- fit_TK$par[1]
+  ke_fit_method2_Zn[i] <- fit_TK$par[2]
+
+  # Individual dry-weight trajectory
+  W_T3_i <- organism_i$dw_g
+  W_T1_i <- W_T3_i / W_ratio
+
+  # Integrate the model using the fitted parameters
+  out_fit <- ode(
+    y = c(M1 = 0, M2 = 0),
+    times = times,
+    func = TK_model,
+    parms = c(
+    ku   = ku_fit_method2_Zn[i],
+    ke   = ke_fit_method2_Zn[i],
+      W_T1 = W_T1_i,
+      W_T3 = W_T3_i
+    ),
+    Cw_1 = Cw_isotope1,
+    Cw_2 = Cw_isotope2
+  )
+
+  # Modeled isotope masses at T3
+  M_isotope1_fit[i] <- out_fit[nrow(out_fit), "M1"]
+  M_isotope2_fit[i] <- out_fit[nrow(out_fit), "M2"]
+
+  # Individual fitting diagnostic plot
+  d_fit_i <- as.data.frame(out_fit)
+
+  p_fit_i <- ggplot(d_fit_i, aes(x = time)) +
+
+    geom_line(
+      aes(y = M1, color = "Isotope 1")
+    ) +
+
+    geom_line(
+      aes(y = M2, color = "Isotope 2")
+    ) +
+
+    geom_point(
+      data = data.frame(
+        time = c(T3_day, T3_day),
+        mass = c(
+          organism_i[[isotope_1]],
+          organism_i[[isotope_2]]
+        ),
+        isotope = c(
+          "Isotope 1",
+          "Isotope 2"
+        )
+      ),
+      aes(
+        x = time,
+        y = mass,
+        color = isotope
+      ),
+      inherit.aes = FALSE,
+      size = 2
+    ) +
+
+    scale_color_manual(
+      values = c(
+        "Isotope 1" = "black",
+        "Isotope 2" = "red2"
+      ),
+      labels = c(
+        "Isotope 1" = isotope_1,
+        "Isotope 2" = isotope_2
+      )
+    ) +
+
+    labs(
+      x = "Time (day)",
+      y = "Newly accumulated isotope mass (ng)",
+      color = NULL
+    ) +
+
+    theme_classic()
+
+  # Save one diagnostic plot for each individual
+  ggsave(
+  filename = file.path(
+    diagnostic_dir_method2_Zn,
+    paste0("fit_", i, ".png")
+  ),
+    plot = p_fit_i,
+    dpi = 300
+  )
+}
+
+# Add fitted parameters and modeled values to the T3 data
+fit_method2 <- d_T3_method2 %>%
+  mutate(
+    ku = ku_fit_method2_Zn,
+    ke = ke_fit_method2_Zn,
+    isotope1_modeled = M_isotope1_fit,
+    isotope2_modeled = M_isotope2_fit
+  )
+```
+
+## 5.6 Goodness of fit
+Goodness of fit was evaluated by comparing the modeled and measured newly accumulated isotope masses at T3. The solid line represents the 1:1 relationship, and the dashed lines indicate two-fold deviation from the measured values.
+```{r}
+#==========================================================
+# Method 2: goodness of fit
+#==========================================================
+
+# Combine the two isotopes for plotting
+gof_method2 <- bind_rows(
+  data.frame(
+    measured = fit_method2[[isotope_1]],
+    modeled  = fit_method2$isotope1_modeled,
+    isotope  = "Isotope 1"
+  ),
+  data.frame(
+    measured = fit_method2[[isotope_2]],
+    modeled  = fit_method2$isotope2_modeled,
+    isotope  = "Isotope 2"
+  )
+)
+
+# Modeled vs. measured isotope masses
+p_gof_method2 <- ggplot(
+  gof_method2,
+  aes(
+    x = measured,
+    y = modeled,
+    color = isotope
+  )
+) +
+  geom_point(
+    shape = 21,
+    fill = NA
+  ) +
+
+  geom_abline(
+    slope = 1,
+    intercept = 0
+  ) +
+
+  geom_abline(
+    slope = 1,
+    intercept = log10(2),
+    linetype = "dashed",
+    color = "grey"
+  ) +
+
+  geom_abline(
+    slope = 1,
+    intercept = -log10(2),
+    linetype = "dashed",
+    color = "grey"
+  ) +
+
+  scale_x_log10() +
+  scale_y_log10() +
+
+  annotation_logticks(
+    sides = "bl",
+    size = 0.35,
+    short = unit(0.05, "cm"),
+    mid   = unit(0.07, "cm"),
+    long  = unit(0.10, "cm")
+  ) +
+
+  scale_color_manual(
+    values = c(
+      "Isotope 1" = "black",
+      "Isotope 2" = "red2"
+    ),
+    labels = c(
+      "Isotope 1" = isotope_1,
+      "Isotope 2" = isotope_2
+    )
+  ) +
+
+  labs(
+    x = "Measured newly accumulated isotope mass (ng)",
+    y = "Modeled newly accumulated isotope mass (ng)",
+    color = NULL
+  ) +
+
+  theme_classic() +
+  theme(
+    legend.position = c(0.05, 0.95),
+    legend.justification = c(0, 1)
+  )
+
+p_gof_method2
+```
+
+## 5.7 Export fitted parameters
+The fitted ku and ke values, together with the measured and modeled isotope masses for each T3 individual, were exported for further analysis.
+```{r}
+#==========================================================
+# Method 2: export fitted results
+#==========================================================
+
+write.csv(
+  fit_method2,
+  file = paste0(
+    "Method2_Zn_fitted_parameters_",
+    fit_SN_method2_Zn,
+    ".csv"
+  ),
+  row.names = FALSE
+)
+```
+
+
+# 6. Relationship between dry weight and toxicokinetic parameters
+The relationships between individual dry weight and the fitted uptake and elimination rate constants were evaluated for each metal.
+For each parameter, a common-slope ANCOVA model was fitted on the log10-transformed scale:
+
+log10(parameter) ~ Temperature + log10(dry weight)
+
+The reported coefficient b represents the common body-size slope.
+The corresponding p value represents the body-size effect after accounting for temperature. Asterisks indicate the temperature effect after accounting for body size.
+
+Body size × temperature interactions were evaluated separately as reported in Table S6.
+
+## 6.1 Prepare data for Fig. 4
+The fitting procedures for the two experimental designs—the single-isotope and double-isotope methods—are illustrated in Sections 4 and 5 using representative examples.
+
+Figure 4 was reproduced from the complete set of individual fitted ku and ke values provided in the "Toxicokinetics" sheet of "SI data.xlsx". Dry weight was converted from g to mg for plotting. 
+```{r}
+#==========================================================
+# Fig. 4: prepare toxicokinetic data
+#==========================================================
+
+metal_order <- c(
+  "Zn",
+  "Pb",
+  "Ag",
+  "Cd",
+  "Cu",
+  "Tl"
+)
+
+fig4_data <- d_tk_all %>%
+  filter(
+    Stage == "T3",
+    Metal %in% metal_order,
+    Temperature %in% c(15, 25),
+    !is.na(dw),
+    dw > 0
+  ) %>%
+  mutate(
+    metal = factor(
+      Metal,
+      levels = metal_order
+    ),
+
+    Temp_Group = factor(
+      Temperature,
+      levels = c(15, 25)
+    ),
+
+    dw_mg = dw * 1000
+  )
+
+
+data_ku <- fig4_data %>%
+  filter(
+    !is.na(ku),
+    ku > 0
+  ) %>%
+  transmute(
+    ID,
+    metal,
+    Temp_Group,
+    dw_mg,
+    value = ku
+  )
+
+
+data_ke <- fig4_data %>%
+  filter(
+    !is.na(ke),
+    ke > 0
+  ) %>%
+  transmute(
+    ID,
+    metal,
+    Temp_Group,
+    dw_mg,
+    value = ke
+  )
+```
+
+## 6.2 Common graphical settings
+The two temperature treatments were distinguished by point shape and color. The same graphical settings were used for ku and ke.
+```{r}
+#==========================================================
+# Fig. 4: common graphical settings
+#==========================================================
+
+shape <- c(
+  "15" = 1,
+  "25" = 2
+)
+
+temperature_colors <- c(
+  "15" = "#BC7A8F",
+  "25" = "#771434"
+)
+```
+
+
+## 6.3 ku: common-slope ANCOVA and annotations
+For each metal, a common-slope ANCOVA model was fitted to log10(ku) as a function of temperature and log10-transformed dry weight.
+
+The common body-size slope and its p value were extracted from the model. The temperature effect was represented by significance symbols positioned adjacent to the two fitted parallel lines.
+```{r}
+#==========================================================
+# Fig. 4a: ku ANCOVA and annotations
+#==========================================================
+
+metal_order_ku <- metal_order
+
+# Colors used in the original Fig. 4
+temp_colors_ku <- temperature_colors
+temp_colors_ku2 <- temperature_colors
+temp_fills_ku <- temperature_colors
+
+
+#----------------------------------------------------------
+# Data used for ku
+#----------------------------------------------------------
+
+data_ku_plot <- data_ku %>%
+  filter(
+    metal %in% metal_order_ku,
+    !is.na(value),
+    !is.na(dw_mg),
+    !is.na(Temp_Group),
+    value > 0,
+    dw_mg > 0
+  ) %>%
+  mutate(
+    Temp_Group = factor(
+      Temp_Group,
+      levels = c(15, 25)
+    )
+  )
+
+
+#----------------------------------------------------------
+# Common x and y ranges
+#----------------------------------------------------------
+
+x_data_min_ku <- min(
+  data_ku_plot$dw_mg,
+  na.rm = TRUE
+)
+
+x_data_max_ku <- max(
+  data_ku_plot$dw_mg,
+  na.rm = TRUE
+)
+
+x_limits_ku <- c(
+  x_data_min_ku * 0.90,
+  max(
+    1200,
+    x_data_max_ku * 1.80
+  )
+)
+
+x_breaks_ku <- c(
+  1,
+  10,
+  100,
+  1000
+)
+
+x_breaks_ku <- x_breaks_ku[
+  x_breaks_ku >= x_limits_ku[1] &
+    x_breaks_ku <= x_limits_ku[2]
+]
+
+
+log_y_range_ku <- range(
+  log10(data_ku_plot$value),
+  na.rm = TRUE
+)
+
+y_limits_ku <- 10^(
+  log_y_range_ku +
+    c(-0.12, 0.08)
+)
+
+y_breaks_ku <- c(
+  0.1,
+  1,
+  10
+)
+
+y_breaks_ku <- y_breaks_ku[
+  y_breaks_ku >= y_limits_ku[1] &
+    y_breaks_ku <= y_limits_ku[2]
+]
+
+
+#----------------------------------------------------------
+# Common-slope ANCOVA
+#----------------------------------------------------------
+
+models_parallel_ku <- lapply(
+  metal_order_ku,
+  function(metal_i_ku) {
+
+    data_i_ku <- data_ku_plot %>%
+      filter(
+        metal == metal_i_ku
+      )
+
+    lm(
+      log10(value) ~
+        Temp_Group +
+        log10(dw_mg),
+      data = data_i_ku
+    )
+  }
+)
+
+names(models_parallel_ku) <- metal_order_ku
+
+
+#----------------------------------------------------------
+# Temperature and body-size effects
+#----------------------------------------------------------
+
+ancova_stats_ku <- lapply(
+  metal_order_ku,
+  function(metal_i_ku) {
+
+    model_i_ku <-
+      models_parallel_ku[[metal_i_ku]]
+
+    test_table_ku <- drop1(
+      model_i_ku,
+      test = "F"
+    )
+
+    Temp_Group_p_ku <-
+      test_table_ku[
+        "Temp_Group",
+        "Pr(>F)"
+      ]
+
+    log_dw_p_ku <-
+      test_table_ku[
+        "log10(dw_mg)",
+        "Pr(>F)"
+      ]
+
+    data.frame(
+      metal = metal_i_ku,
+
+      Temp_Group_p_ku =
+        unname(
+          Temp_Group_p_ku
+        ),
+
+      log_dw_p_ku =
+        unname(
+          log_dw_p_ku
+        ),
+
+      Temp_Group_signif_ku =
+        case_when(
+          Temp_Group_p_ku < 0.001 ~ "***",
+          Temp_Group_p_ku < 0.01  ~ "**",
+          Temp_Group_p_ku < 0.05  ~ "*",
+          TRUE                    ~ "ns"
+        )
+    )
+  }
+) %>%
+  bind_rows()
+
+
+#----------------------------------------------------------
+# Common body-size slope
+#----------------------------------------------------------
+
+parallel_stats_ku <- lapply(
+  metal_order_ku,
+  function(metal_i_ku) {
+
+    model_i_ku <-
+      models_parallel_ku[[metal_i_ku]]
+
+    b_common_ku <-
+      coef(
+        model_i_ku
+      )[["log10(dw_mg)"]]
+
+    data.frame(
+      metal = metal_i_ku,
+      b_ku = unname(
+        b_common_ku
+      )
+    )
+  }
+) %>%
+  bind_rows() %>%
+  left_join(
+    ancova_stats_ku %>%
+      dplyr::select(
+        metal,
+        Temp_Group_p_ku,
+        Temp_Group_signif_ku,
+        log_dw_p_ku
+      ),
+    by = "metal"
+  )
+
+
+#----------------------------------------------------------
+# Labels for b and p
+#----------------------------------------------------------
+
+format_b_expression_ku <- function(
+    b_value_ku
+) {
+
+  paste0(
+    "italic(b)*' = '*'",
+    sprintf(
+      "%.3f",
+      b_value_ku
+    ),
+    "'"
+  )
+}
+
+
+format_p_expression_ku <- function(
+    p_value_ku
+) {
+
+  if (is.na(p_value_ku)) {
+    return(
+      "italic(p)==NA"
+    )
+  }
+
+  if (p_value_ku < 0.001) {
+    return(
+      "italic(p)<0.001"
+    )
+  }
+
+  paste0(
+    "italic(p)*' = '*'",
+    sprintf(
+      "%.3f",
+      p_value_ku
+    ),
+    "'"
+  )
+}
+
+
+#----------------------------------------------------------
+# Positions of b and p
+#----------------------------------------------------------
+
+text_position_ku <- data.frame(
+  metal = metal_order_ku,
+
+  b_npcx_ku = c(
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10
+  ),
+
+  b_npcy_ku = c(
+    0.165,
+    0.165,
+    0.165,
+    0.165,
+    0.165,
+    0.56
+  ),
+
+  p_npcx_ku = c(
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10
+  ),
+
+  p_npcy_ku = c(
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.49
+  ),
+
+  stringsAsFactors = FALSE
+)
+
+
+#----------------------------------------------------------
+# Temperature-significance positions
+#----------------------------------------------------------
+
+signif_control_ku <- data.frame(
+  metal = metal_order_ku,
+
+  signif_npcx_ku = rep(
+    0.90,
+    length(
+      metal_order_ku
+    )
+  ),
+
+  signif_y_shift_ku = c(
+    -0.025,
+    -0.005,
+     0,
+     0,
+     0.005,
+     0.025
+  ),
+
+  stringsAsFactors = FALSE
+)
+
+
+# Position significance symbols between the two parallel lines
+signif_positions_ku <- lapply(
+  metal_order_ku,
+  function(metal_i_ku) {
+
+    model_i_ku <-
+      models_parallel_ku[[metal_i_ku]]
+
+    control_i_ku <-
+      signif_control_ku %>%
+      filter(
+        metal == metal_i_ku
+      )
+
+    x_npc_ku <-
+      control_i_ku$signif_npcx_ku
+
+    log_x_value_ku <-
+      log10(
+        x_limits_ku[1]
+      ) +
+      x_npc_ku *
+      (
+        log10(
+          x_limits_ku[2]
+        ) -
+        log10(
+          x_limits_ku[1]
+        )
+      )
+
+    x_value_ku <-
+      10^log_x_value_ku
+
+    prediction_data_ku <- data.frame(
+      Temp_Group = factor(
+        c(
+          15,
+          25
+        ),
+        levels = c(
+          15,
+          25
+        )
+      ),
+
+      dw_mg = c(
+        x_value_ku,
+        x_value_ku
+      )
+    )
+
+    predicted_log_ku <- predict(
+      model_i_ku,
+      newdata =
+        prediction_data_ku
+    )
+
+    midpoint_log_ku <-
+      mean(
+        predicted_log_ku
+      )
+
+    midpoint_npcy_ku <-
+      (
+        midpoint_log_ku -
+          log10(
+            y_limits_ku[1]
+          )
+      ) /
+      (
+        log10(
+          y_limits_ku[2]
+        ) -
+          log10(
+            y_limits_ku[1]
+          )
+      )
+
+    midpoint_npcy_ku <-
+      midpoint_npcy_ku +
+      control_i_ku$
+        signif_y_shift_ku
+
+    midpoint_npcy_ku <- pmin(
+      pmax(
+        midpoint_npcy_ku,
+        0.02
+      ),
+      0.98
+    )
+
+    data.frame(
+      metal = metal_i_ku,
+
+      signif_npcx_ku =
+        x_npc_ku,
+
+      signif_npcy_ku =
+        midpoint_npcy_ku
+    )
+  }
+) %>%
+  bind_rows()
+
+
+#----------------------------------------------------------
+# Final ku annotation data
+#----------------------------------------------------------
+
+annotation_ku <- parallel_stats_ku %>%
+  left_join(
+    text_position_ku,
+    by = "metal"
+  ) %>%
+  left_join(
+    signif_positions_ku,
+    by = "metal"
+  ) %>%
+  rowwise() %>%
+  mutate(
+    b_label_ku =
+      format_b_expression_ku(
+        b_ku
+      ),
+
+    p_label_ku =
+      format_p_expression_ku(
+        log_dw_p_ku
+      )
+  ) %>%
+  ungroup()
+
+print(
+  annotation_ku
+)
+```
+
+## 6.4 ku: plot individual panels
+```{r}
+#==========================================================
+# Fig. 4a: plot ku panels
+#==========================================================
+
+make_ku_plot <- function(
+    metal_name_ku,
+    show_y_axis_ku = FALSE
+) {
+
+  plot_data_ku <- data_ku_plot %>%
+    filter(
+      metal == metal_name_ku
+    )
+
+  annotation_data_ku <-
+    annotation_ku %>%
+    filter(
+      metal == metal_name_ku
+    )
+
+
+  plot_obj_ku <- ggplot(
+    plot_data_ku,
+    aes(
+      x = dw_mg,
+      y = value,
+      color = Temp_Group,
+      fill = Temp_Group,
+      shape = Temp_Group
+    )
+  ) +
+
+    geom_point(
+      aes(
+        color = Temp_Group
+      ),
+      fill = NA,
+      size = 1.20,
+      stroke = 0.50,
+      show.legend = TRUE
+    ) +
+
+    scale_color_manual(
+      name = NULL,
+      values = temp_colors_ku,
+      breaks = c(
+        "15",
+        "25"
+      ),
+      labels = c(
+        "15 °C",
+        "25 °C"
+      ),
+      drop = FALSE,
+
+      guide =
+        if (
+          metal_name_ku == "Tl"
+        ) {
+
+          guide_legend(
+            ncol = 1,
+            byrow = TRUE,
+
+            override.aes = list(
+              shape =
+                unname(
+                  shape
+                ),
+              fill = NA,
+              color =
+                unname(
+                  temp_colors_ku
+                ),
+              linetype = 0,
+              alpha = 1
+            )
+          )
+
+        } else {
+
+          "none"
+        }
+    ) +
+    # Common-slope ANCOVA
+    moderndive::geom_parallel_slopes(
+      mapping = aes(
+        color = Temp_Group
+      ),
+      se = TRUE,
+      level = 0.95,
+      formula = y ~ x,
+      linewidth = 0.5,
+      alpha = 0.2,
+      show.legend = FALSE
+    ) +
+    scale_shape_manual(
+      values = shape,
+      breaks = c(
+        "15",
+        "25"
+      ),
+      drop = FALSE,
+      guide = "none"
+    ) +
+
+    scale_x_log10(
+      breaks = x_breaks_ku
+    ) +
+
+    scale_y_log10(
+      breaks = y_breaks_ku,
+
+      labels =
+        function(
+          y_value_ku
+        ) {
+
+          format(
+            y_value_ku,
+            scientific = FALSE,
+            trim = TRUE,
+            drop0trailing = TRUE
+          )
+        }
+    ) +
+
+    coord_cartesian(
+      xlim = x_limits_ku,
+      ylim = y_limits_ku,
+      clip = "off"
+    ) +
+
+    scale_fill_manual(
+      name = NULL,
+      values = temp_fills_ku,
+      breaks = c(
+        "15",
+        "25"
+      ),
+      labels = c(
+        "15 °C",
+        "25 °C"
+      ),
+      drop = FALSE
+    ) +
+
+    labs(
+      title = metal_name_ku,
+      x = NULL,
+
+      y = expression(
+        italic(k)[u] ~
+          (L ~ g^-1 ~ d^-1)
+      )
+    ) +
+
+    theme_classic() +
+
+    theme(
+      plot.title =
+        element_text(
+          size = 12,
+          face = "bold",
+          hjust = 0.02,
+          margin = margin(
+            b = 4
+          )
+        ),
+
+      legend.position = "none",
+
+      axis.title.x =
+        element_blank(),
+
+      axis.text.x =
+        element_blank()
+    ) +
+
+    annotation_logticks(
+      sides = "b",
+      linewidth = 0.35,
+      short = unit(
+        0.05,
+        "cm"
+      ),
+      mid = unit(
+        0.07,
+        "cm"
+      ),
+      long = unit(
+        0.1,
+        "cm"
+      )
+    ) +
+
+    # Common body-size slope
+    ggpp::geom_text_npc(
+      data =
+        annotation_data_ku,
+
+      aes(
+        npcx = b_npcx_ku,
+        npcy = b_npcy_ku,
+        label = b_label_ku
+      ),
+
+      inherit.aes = FALSE,
+      parse = TRUE,
+      hjust = 0,
+      vjust = 0.5,
+      size = 2.25,
+      color = "black"
+    ) +
+
+    # Body-size effect
+    ggpp::geom_text_npc(
+      data =
+        annotation_data_ku,
+
+      aes(
+        npcx = p_npcx_ku,
+        npcy = p_npcy_ku,
+        label = p_label_ku
+      ),
+
+      inherit.aes = FALSE,
+      parse = TRUE,
+      hjust = 0,
+      vjust = 0.5,
+      size = 2.25,
+      color = "black"
+    ) +
+
+    # Temperature effect
+    ggpp::geom_text_npc(
+      data =
+        annotation_data_ku,
+
+      aes(
+        npcx =
+          signif_npcx_ku,
+        npcy =
+          signif_npcy_ku,
+        label =
+          Temp_Group_signif_ku
+      ),
+
+      inherit.aes = FALSE,
+      hjust = 0.5,
+      vjust = 0.5,
+      size = 4,
+      color = "black",
+      angle = 270
+    )
+
+
+  # Only Zn retains the y axis
+  if (show_y_axis_ku) {
+
+    plot_obj_ku <-
+      plot_obj_ku +
+
+      annotation_logticks(
+        sides = "bl",
+        linewidth = 0.35,
+        short = unit(
+          0.05,
+          "cm"
+        ),
+        mid = unit(
+          0.07,
+          "cm"
+        ),
+        long = unit(
+          0.1,
+          "cm"
+        )
+      )
+
+  } else {
+
+    plot_obj_ku <-
+      plot_obj_ku +
+
+      theme(
+        axis.title.y =
+          element_blank(),
+
+        axis.text.y =
+          element_blank(),
+
+        axis.ticks.y =
+          element_blank(),
+
+        axis.line.y =
+          element_blank()
+      )
+  }
+
+
+  # Legend only in the Tl panel
+  if (
+    metal_name_ku == "Tl"
+  ) {
+
+    plot_obj_ku <-
+      plot_obj_ku +
+
+      theme(
+        legend.position = c(
+          0.37,
+          0.885
+        ),
+
+        legend.justification = c(
+          0,
+          1
+        ),
+
+        legend.direction =
+          "vertical",
+
+        legend.text =
+          element_text(
+            size = 8.0,
+            color = "black",
+            margin = margin(
+              t = -2,
+              r = 0,
+              b = -2,
+              l = 0
+            )
+          ),
+
+        legend.key.height =
+          unit(
+            0.35,
+            "cm"
+          ),
+
+        legend.key.width =
+          unit(
+            0.43,
+            "cm"
+          ),
+
+        legend.spacing.y =
+          unit(
+            -0.10,
+            "cm"
+          ),
+
+        legend.margin =
+          margin(
+            t = 0,
+            r = 0,
+            b = 0,
+            l = 0
+          ),
+
+        legend.box.spacing =
+          unit(
+            0,
+            "cm"
+          ),
+
+        legend.background =
+          element_blank()
+      )
+  }
+
+  return(
+    plot_obj_ku
+  )
+}
+
+
+ku_plot_list <- lapply(
+  seq_along(
+    metal_order_ku
+  ),
+  function(
+      index_ku
+  ) {
+
+    make_ku_plot(
+      metal_name_ku =
+        metal_order_ku[
+          index_ku
+        ],
+
+      show_y_axis_ku =
+        index_ku == 1
+    )
+  }
+)
+
+names(
+  ku_plot_list
+) <- metal_order_ku
+```
+
+
+## 6.5 ke: common-slope ANCOVA and annotations
+The same common-slope ANCOVA was applied to ke. The x-axis range was kept identical to that used for ku to ensure alignment between the two rows of Fig. 4.
+```{r}
+#==========================================================
+# Fig. 4b: ke ANCOVA and annotations
+#==========================================================
+
+metal_order_ke <- metal_order
+
+temp_colors_ke <- temperature_colors
+temp_colors_ke2 <- temperature_colors
+temp_fills_ke <- temperature_colors
+
+
+#----------------------------------------------------------
+# Data used for ke
+#----------------------------------------------------------
+
+data_ke_plot <- data_ke %>%
+  filter(
+    metal %in% metal_order_ke,
+    !is.na(value),
+    !is.na(dw_mg),
+    !is.na(Temp_Group),
+    value > 0,
+    dw_mg > 0
+  ) %>%
+  mutate(
+    Temp_Group = factor(
+      Temp_Group,
+      levels = c(
+        15,
+        25
+      )
+    )
+  )
+
+
+#----------------------------------------------------------
+# x range identical to ku
+#----------------------------------------------------------
+
+x_limits_ke <-
+  x_limits_ku
+
+x_breaks_ke <- c(
+  1,
+  10,
+  100,
+  1000
+)
+
+x_breaks_ke <- x_breaks_ke[
+  x_breaks_ke >= x_limits_ke[1] &
+    x_breaks_ke <= x_limits_ke[2]
+]
+
+
+#----------------------------------------------------------
+# y range for ke
+#----------------------------------------------------------
+
+log_y_range_ke <- range(
+  log10(
+    data_ke_plot$value
+  ),
+  na.rm = TRUE
+)
+
+y_limits_ke <- 10^(
+  log_y_range_ke +
+    c(
+      -0.12,
+      0.08
+    )
+)
+
+candidate_y_breaks_ke <- c(
+  0.0001,
+  0.001,
+  0.01,
+  0.1,
+  1,
+  10
+)
+
+y_breaks_ke <-
+  candidate_y_breaks_ke[
+    candidate_y_breaks_ke >=
+      y_limits_ke[1] &
+      candidate_y_breaks_ke <=
+      y_limits_ke[2]
+  ]
+
+
+#----------------------------------------------------------
+# Common-slope ANCOVA
+#----------------------------------------------------------
+
+models_parallel_ke <- lapply(
+  metal_order_ke,
+  function(
+      metal_i_ke
+  ) {
+
+    data_i_ke <- data_ke_plot %>%
+      filter(
+        metal ==
+          metal_i_ke
+      )
+
+    lm(
+      log10(value) ~
+        Temp_Group +
+        log10(dw_mg),
+      data = data_i_ke
+    )
+  }
+)
+
+names(
+  models_parallel_ke
+) <- metal_order_ke
+
+
+#----------------------------------------------------------
+# Temperature and body-size effects
+#----------------------------------------------------------
+
+ancova_stats_ke <- lapply(
+  metal_order_ke,
+  function(
+      metal_i_ke
+  ) {
+
+    model_i_ke <-
+      models_parallel_ke[[metal_i_ke]]
+
+    test_table_ke <- drop1(
+      model_i_ke,
+      test = "F"
+    )
+
+    Temp_Group_p_ke <-
+      test_table_ke[
+        "Temp_Group",
+        "Pr(>F)"
+      ]
+
+    log_dw_p_ke <-
+      test_table_ke[
+        "log10(dw_mg)",
+        "Pr(>F)"
+      ]
+
+    data.frame(
+      metal =
+        metal_i_ke,
+
+      Temp_Group_p_ke =
+        unname(
+          Temp_Group_p_ke
+        ),
+
+      log_dw_p_ke =
+        unname(
+          log_dw_p_ke
+        ),
+
+      Temp_Group_signif_ke =
+        case_when(
+          Temp_Group_p_ke < 0.001 ~ "***",
+          Temp_Group_p_ke < 0.01  ~ "**",
+          Temp_Group_p_ke < 0.05  ~ "*",
+          TRUE                    ~ "ns"
+        )
+    )
+  }
+) %>%
+  bind_rows()
+
+
+#----------------------------------------------------------
+# Common body-size slope
+#----------------------------------------------------------
+
+parallel_stats_ke <- lapply(
+  metal_order_ke,
+  function(
+      metal_i_ke
+  ) {
+
+    model_i_ke <-
+      models_parallel_ke[[metal_i_ke]]
+
+    b_common_ke <-
+      coef(
+        model_i_ke
+      )[["log10(dw_mg)"]]
+
+    data.frame(
+      metal =
+        metal_i_ke,
+
+      b_ke =
+        unname(
+          b_common_ke
+        )
+    )
+  }
+) %>%
+  bind_rows() %>%
+  left_join(
+    ancova_stats_ke %>%
+      dplyr::select(
+        metal,
+        Temp_Group_p_ke,
+        Temp_Group_signif_ke,
+        log_dw_p_ke
+      ),
+    by = "metal"
+  )
+
+
+#----------------------------------------------------------
+# Labels for b and p
+#----------------------------------------------------------
+
+format_b_expression_ke <- function(
+    b_value_ke
+) {
+
+  paste0(
+    "italic(b)*' = '*'",
+    sprintf(
+      "%.3f",
+      b_value_ke
+    ),
+    "'"
+  )
+}
+
+
+format_p_expression_ke <- function(
+    p_value_ke
+) {
+
+  if (
+    is.na(
+      p_value_ke
+    )
+  ) {
+
+    return(
+      "italic(p)==NA"
+    )
+  }
+
+  if (
+    p_value_ke < 0.001
+  ) {
+
+    return(
+      "italic(p)<0.001"
+    )
+  }
+
+  paste0(
+    "italic(p)*' = '*'",
+    sprintf(
+      "%.3f",
+      p_value_ke
+    ),
+    "'"
+  )
+}
+
+
+#----------------------------------------------------------
+# Positions of b and p
+#----------------------------------------------------------
+
+text_position_ke <- data.frame(
+  metal = metal_order_ke,
+
+  b_npcx_ke = c(
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10
+  ),
+
+  b_npcy_ke = c(
+    0.165,
+    0.165,
+    0.165,
+    0.88,
+    0.165,
+    0.165
+  ),
+
+  p_npcx_ke = c(
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10,
+    0.10
+  ),
+
+  p_npcy_ke = c(
+    0.10,
+    0.10,
+    0.10,
+    0.81,
+    0.10,
+    0.10
+  ),
+
+  stringsAsFactors =
+    FALSE
+)
+
+
+#----------------------------------------------------------
+# Temperature-significance positions
+#----------------------------------------------------------
+
+signif_positions_ke <- data.frame(
+  metal = metal_order_ke,
+
+  signif_npcx_ke = c(
+    0.90,
+    0.90,
+    0.90,
+    0.90,
+    0.90,
+    0.90
+  ),
+
+  signif_npcy_ke = c(
+    0.68,
+    0.25,
+    0.68,
+    0.25,
+    0.50,
+    0.92
+  ),
+
+  stringsAsFactors =
+    FALSE
+)
+
+
+#----------------------------------------------------------
+# Final ke annotation data
+#----------------------------------------------------------
+
+annotation_ke <- parallel_stats_ke %>%
+  left_join(
+    text_position_ke,
+    by = "metal"
+  ) %>%
+  left_join(
+    signif_positions_ke,
+    by = "metal"
+  ) %>%
+  rowwise() %>%
+  mutate(
+    b_label_ke =
+      format_b_expression_ke(
+        b_ke
+      ),
+
+    p_label_ke =
+      format_p_expression_ke(
+        log_dw_p_ke
+      )
+  ) %>%
+  ungroup()
+
+print(
+  annotation_ke
+)
+```
+
+## 6.6 ke: plot individual panels
+Points represent individual fitted ke values. Parallel lines and their 95% confidence intervals were obtained from the common-slope ANCOVA.
+```{r}
+#==========================================================
+# Fig. 4b: plot ke panels
+#==========================================================
+
+make_ke_plot <- function(
+    metal_name_ke,
+    show_y_axis_ke = FALSE
+) {
+
+  plot_data_ke <- data_ke_plot %>%
+    filter(
+      metal == metal_name_ke
+    )
+
+  annotation_data_ke <-
+    annotation_ke %>%
+    filter(
+      metal == metal_name_ke
+    )
+
+
+  plot_obj_ke <- ggplot(
+    plot_data_ke,
+    aes(
+      x = dw_mg,
+      y = value,
+      fill = Temp_Group,
+      color = Temp_Group,
+      shape = Temp_Group
+    )
+  ) +
+
+    geom_point(
+      aes(
+        color = Temp_Group
+      ),
+      fill = NA,
+      size = 1.20,
+      stroke = 0.50,
+      show.legend = FALSE
+    )
+
+
+  plot_obj_ke <- plot_obj_ke +
+
+    scale_color_manual(
+      values =
+        temp_colors_ke,
+      drop = FALSE
+    ) +
+
+    scale_shape_manual(
+      values = shape,
+      breaks = c(
+        "15",
+        "25"
+      ),
+      drop = FALSE,
+      guide = "none"
+    ) +
+    # Common-slope ANCOVA
+    moderndive::geom_parallel_slopes(
+      mapping = aes(
+        color = Temp_Group,
+        fill = Temp_Group
+      ),
+      se = TRUE,
+      level = 0.95,
+      formula = y ~ x,
+      linewidth = 0.5,
+      alpha = 0.2,
+      show.legend = FALSE
+    ) +
+    scale_x_log10(
+      breaks =
+        x_breaks_ke,
+
+      labels = function(x) {
+        parse(
+          text = paste0(
+            "10^",
+            log10(x)
+          )
+        )
+      }
+    ) +
+
+    scale_y_log10(
+      breaks =
+        y_breaks_ke,
+
+      labels =
+        function(
+          y_value_ke
+        ) {
+
+          format(
+            y_value_ke,
+            scientific = FALSE,
+            trim = TRUE,
+            drop0trailing = TRUE
+          )
+        }
+    ) +
+
+    coord_cartesian(
+      xlim =
+        x_limits_ke,
+      ylim =
+        y_limits_ke,
+      clip = "off"
+    ) +
+
+    scale_fill_manual(
+      values =
+        temp_fills_ke,
+      drop = FALSE
+    ) +
+
+    labs(
+      title =
+        metal_name_ke,
+
+      x = NULL,
+
+      y = expression(
+        italic(k)[e] ~
+          (d^-1)
+      )
+    ) +
+
+    theme_classic() +
+
+    theme(
+      plot.title =
+        element_text(
+          size = 12,
+          face = "bold",
+          hjust = 0.02,
+          margin = margin(
+            b = 4
+          )
+        ),
+
+      legend.position =
+        "none",
+
+      axis.title.x =
+        element_blank()
+    ) +
+
+    annotation_logticks(
+      sides = "b",
+      linewidth = 0.35,
+      short = unit(
+        0.05,
+        "cm"
+      ),
+      mid = unit(
+        0.07,
+        "cm"
+      ),
+      long = unit(
+        0.1,
+        "cm"
+      )
+    ) +
+
+    # Common body-size slope
+    ggpp::geom_text_npc(
+      data =
+        annotation_data_ke,
+
+      aes(
+        npcx = b_npcx_ke,
+        npcy = b_npcy_ke,
+        label = b_label_ke
+      ),
+
+      inherit.aes = FALSE,
+      parse = TRUE,
+      hjust = 0,
+      vjust = 0.5,
+      size = 2.25,
+      color = "black"
+    ) +
+
+    # Body-size effect
+    ggpp::geom_text_npc(
+      data =
+        annotation_data_ke,
+
+      aes(
+        npcx = p_npcx_ke,
+        npcy = p_npcy_ke,
+        label = p_label_ke
+      ),
+
+      inherit.aes = FALSE,
+      parse = TRUE,
+      hjust = 0,
+      vjust = 0.5,
+      size = 2.25,
+      color = "black"
+    ) +
+
+    # Temperature effect
+    ggpp::geom_text_npc(
+      data =
+        annotation_data_ke,
+
+      aes(
+        npcx =
+          signif_npcx_ke,
+        npcy =
+          signif_npcy_ke,
+        label =
+          Temp_Group_signif_ke
+      ),
+
+      inherit.aes = FALSE,
+      hjust = 0.5,
+      vjust = 0.5,
+      size = 4,
+      color = "black",
+      angle = 270
+    )
+
+
+  # Only Zn retains the y axis
+  if (
+    show_y_axis_ke
+  ) {
+
+    plot_obj_ke <-
+      plot_obj_ke +
+
+      annotation_logticks(
+        sides = "l",
+        linewidth = 0.35,
+        short = unit(
+          0.05,
+          "cm"
+        ),
+        mid = unit(
+          0.07,
+          "cm"
+        ),
+        long = unit(
+          0.1,
+          "cm"
+        )
+      )
+
+  } else {
+
+    plot_obj_ke <-
+      plot_obj_ke +
+
+      theme(
+        axis.title.y =
+          element_blank(),
+
+        axis.text.y =
+          element_blank(),
+
+        axis.ticks.y =
+          element_blank(),
+
+        axis.line.y =
+          element_blank()
+      )
+  }
+
+  return(
+    plot_obj_ke
+  )
+}
+
+
+ke_plot_list <- lapply(
+  seq_along(
+    metal_order_ke
+  ),
+  function(
+      index_ke
+  ) {
+
+    make_ke_plot(
+      metal_name_ke =
+        metal_order_ke[
+          index_ke
+        ],
+
+      show_y_axis_ke =
+        index_ke == 1
+    )
+  }
+)
+
+names(
+  ke_plot_list
+) <- metal_order_ke
+```
+
+## 6.7 Assemble
+The six metal panels were arranged in the order Zn, Pb, Ag, Cd, Cu, and Tl. ku is shown in the upper row and ke in the lower row.
+```{r}
+#==========================================================
+# Fig. 4: assemble ku and ke panels
+#==========================================================
+
+ku_plot_list_ab <-
+  ku_plot_list
+
+ke_plot_list_ab <-
+  ke_plot_list
+
+
+# Add panel labels
+ku_plot_list_ab[[1]] <-
+  ku_plot_list_ab[[1]] +
+
+  labs(
+    tag = "a"
+  ) +
+
+  theme(
+    plot.tag =
+      element_text(
+        size = 14,
+        face = "bold"
+      ),
+
+    plot.tag.position = c(
+      0.02,
+      0.98
+    )
+  )
+
+
+ke_plot_list_ab[[1]] <-
+  ke_plot_list_ab[[1]] +
+
+  labs(
+    tag = "b"
+  ) +
+
+  theme(
+    plot.tag =
+      element_text(
+        size = 14,
+        face = "bold"
+      ),
+
+    plot.tag.position = c(
+      0.02,
+      0.98
+    )
+  )
+
+
+# Assemble each row
+ku_row_ab <-
+  patchwork::wrap_plots(
+    ku_plot_list_ab,
+    nrow = 1,
+    ncol = 6
+  )
+
+ke_row_ab <-
+  patchwork::wrap_plots(
+    ke_plot_list_ab,
+    nrow = 1,
+    ncol = 6
+  )
+
+
+# Shared x-axis title
+x_title_row <-
+  patchwork::wrap_elements(
+    full =
+      grid::textGrob(
+        label =
+          "Dry weight (mg)",
+
+        x =
+          unit(
+            0.5,
+            "npc"
+          ),
+
+        y =
+          unit(
+            0.5,
+            "npc"
+          ),
+
+        just =
+          "center",
+
+        gp =
+          grid::gpar(
+            fontsize = 11
+          )
+      )
+  )
+
+
+# Final Fig. 4
+final_ku_ke <- (
+  ku_row_ab /
+    ke_row_ab /
+    x_title_row
+) +
+
+  patchwork::plot_layout(
+    heights = c(
+      1.00,
+      1.08,
+      0.07
+    )
+  )
+
+final_ku_ke
+```
+
+## 6.8 Save Fig. 4
+```{r}
+#==========================================================
+# Save Fig. 4
+#==========================================================
+
+ggsave(
+  filename =
+    "Fig4. Dw_Temp vs ku_ke.png",
+
+  plot =
+    final_ku_ke,
+
+  width =
+    565 / 90,
+
+  height =
+    414 / 90,
+
+  dpi = 900,
+
+  bg = "white"
+)
+
+
+ggsave(
+  filename =
+    "Fig4. Dw_Temp vs ku_ke.pdf",
+
+  plot =
+    final_ku_ke,
+
+  width =
+    565 / 90,
+
+  height =
+    414 / 90,
+
+  bg = "white"
+)
+```
+
