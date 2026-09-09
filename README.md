@@ -11,7 +11,7 @@ The study estimates individual uptake (*k*<sub>u</sub>) and elimination
 
 ## Files
 
-- **`SI_data.xlsx`**  
+- **`SI data.xlsx`**  
   Data used for toxicokinetic model fitting and subsequent analyses.
 
   - `Isotope in mussel`: mussel size, dry weight, and newly accumulated
@@ -22,7 +22,7 @@ The study estimates individual uptake (*k*<sub>u</sub>) and elimination
     *k*<sub>e</sub> values and corresponding measured and modeled metal
     masses.
 
-- **`Individual-level_toxicokinetics.Rmd`**  
+- **`Individual-level toxicokinetics.Rmd`**  
   R code for individual-level toxicokinetic model fitting using the
   single-isotope and double-isotope approaches. The file also includes
   model–measurement comparisons and code for reproducing the
@@ -30,7 +30,7 @@ The study estimates individual uptake (*k*<sub>u</sub>) and elimination
 
 ## Running the code
 
-Place `Individual-level_toxicokinetics.Rmd` and `SI_data.xlsx` in the
+Place `Individual-level toxicokinetics.Rmd` and `SI data.xlsx` in the
 same directory and open the R Markdown file in RStudio.
 
 Required R packages:
